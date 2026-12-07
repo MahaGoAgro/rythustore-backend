@@ -2,6 +2,7 @@ const express = require("express");
 const prisma  = require("../config/db");
 const { protect, adminOnly } = require("../middleware/auth");
 const log = require("../utils/logger");
+const { createOrderFromCart, resolveAddress, CartError } = require("../utils/pricing");
 
 const router = express.Router();
 
@@ -58,50 +59,28 @@ router.get("/:id", async (req, res) => {
 });
 
 // ── POST /api/orders ───────────────────────────
-// Place a COD order
+// Place a COD order. The browser sends only the address id; prices, sizes and
+// the total are all computed on the server from the cart.
 router.post("/", async (req, res) => {
   try {
-    const { address } = req.body;
+    const address = await resolveAddress(req.user.id, req.body.addressId, req.body.address);
 
-    if (!address) {
-      return res.status(400).json({ success: false, message: "Delivery address is required!" });
-    }
-
-    const cartItems = await prisma.cartItem.findMany({
-      where:   { userId: req.user.id },
-      include: { product: true },
+    const order = await createOrderFromCart({
+      userId:      req.user.id,
+      address,
+      paymentMode: "COD",
+      status:      "PLACED",
     });
 
-    if (cartItems.length === 0) {
-      return res.status(400).json({ success: false, message: "Your cart is empty!" });
-    }
-
-    const totalAmount = cartItems.reduce((sum, item) => sum + item.product.price * item.quantity, 0);
-
-    const order = await prisma.order.create({
-      data: {
-        userId:      req.user.id,
-        address,
-        totalAmount,
-        status:      "PLACED",
-        paymentMode: "COD",
-        items: {
-          create: cartItems.map(item => ({
-            productId: item.productId,
-            quantity:  item.quantity,
-            price:     item.product.price,
-          })),
-        },
-      },
-      include: { items: { include: { product: true } } },
-    });
-
-    // Clear cart after order placed
-    await prisma.cartItem.deleteMany({ where: { userId: req.user.id } });
+    log.info("ORDER_PLACED", { userId: req.user.id, orderId: order.id, total: order.totalAmount, mode: "COD" });
 
     res.status(201).json({ success: true, message: "Order placed successfully!", order });
   } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
+    if (err instanceof CartError) {
+      return res.status(err.status).json({ success: false, message: err.message });
+    }
+    log.error("ORDER_PLACE_ERROR", err);
+    res.status(500).json({ success: false, message: "Could not place your order. Please try again." });
   }
 });
 
