@@ -30,39 +30,51 @@ router.get("/", async (req, res) => {
   }
 });
 
+// Validate + clean a request body. Returns { error } or { data }.
+const readAddress = (body) => {
+  const label   = clean(body.label,   40);
+  const line1   = clean(body.line1,   200);
+  const city    = clean(body.city,    80);
+  const state   = clean(body.state,   80);
+  const pincode = clean(body.pincode, 6);
+  const phone   = normalizePhone(body.phone);
+
+  if (!label || !line1 || !city || !state || !pincode || !phone) return { error: "Please fill all fields!" };
+  if (/[<>]/.test(label + line1 + city + state))                 return { error: "Please remove < and > characters from the address." };
+  if (!/^[1-9]\d{5}$/.test(pincode))                             return { error: "Pincode must be 6 digits." };
+  if (!/^[6-9]\d{9}$/.test(phone))                               return { error: "Enter a valid 10-digit mobile number." };
+  return { data: { label, line1, city, state, pincode, phone } };
+};
+
 // ── POST /api/addresses ────────────────────────
 router.post("/", async (req, res) => {
   try {
-    const label   = clean(req.body.label,   40);
-    const line1   = clean(req.body.line1,   200);
-    const city    = clean(req.body.city,    80);
-    const state   = clean(req.body.state,   80);
-    const pincode = clean(req.body.pincode, 6);
-    const phone   = normalizePhone(req.body.phone);
-
-    if (!label || !line1 || !city || !state || !pincode || !phone) {
-      return res.status(400).json({ success: false, message: "Please fill all fields!" });
-    }
-    if (/[<>]/.test(label + line1 + city + state)) {
-      return res.status(400).json({ success: false, message: "Please remove < and > characters from the address." });
-    }
-    if (!/^[1-9]\d{5}$/.test(pincode)) {
-      return res.status(400).json({ success: false, message: "Pincode must be 6 digits." });
-    }
-    if (!/^[6-9]\d{9}$/.test(phone)) {
-      return res.status(400).json({ success: false, message: "Enter a valid 10-digit mobile number." });
-    }
+    const { error, data } = readAddress(req.body);
+    if (error) return res.status(400).json({ success: false, message: error });
 
     const count = await prisma.address.count({ where: { userId: req.user.id } });
     if (count >= MAX_ADDRESSES) {
       return res.status(400).json({ success: false, message: `You can save up to ${MAX_ADDRESSES} addresses. Delete one first.` });
     }
 
-    const address = await prisma.address.create({
-      data: { userId: req.user.id, label, line1, city, state, pincode, phone },
-    });
-
+    const address = await prisma.address.create({ data: { userId: req.user.id, ...data } });
     res.status(201).json({ success: true, address });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// ── PUT /api/addresses/:id  (edit) ─────────────
+router.put("/:id", async (req, res) => {
+  try {
+    const { error, data } = readAddress(req.body);
+    if (error) return res.status(400).json({ success: false, message: error });
+
+    const result = await prisma.address.updateMany({ where: { id: req.params.id, userId: req.user.id }, data });
+    if (result.count === 0) return res.status(404).json({ success: false, message: "Address not found!" });
+
+    const address = await prisma.address.findUnique({ where: { id: req.params.id } });
+    res.json({ success: true, address });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
