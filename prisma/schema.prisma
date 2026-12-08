@@ -51,6 +51,7 @@ model Product {
     rating      Float       @default(0)
     reviews     Int         @default(0)
     inStock     Boolean     @default(true)
+    stock       Int?        // units left; null = not tracked (only the inStock switch applies)
     createdAt   DateTime    @default(now())
     cartItems   CartItem[]
     orderItems  OrderItem[]
@@ -179,6 +180,7 @@ model ProductVariant {
     originalPrice   Float?
     discount        Int       @default(0)
     inStock         Boolean   @default(true)
+    stock           Int?      // units left of THIS size; null = not tracked
     createdAt       DateTime  @default(now())
     product         Product   @relation(fields: [productId], references: [id], onDelete: Cascade)
     cartItems       CartItem[]

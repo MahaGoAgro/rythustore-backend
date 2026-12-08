@@ -103,6 +103,18 @@ router.put("/:id/status", adminOnly, async (req, res) => {
       return res.status(404).json({ success: false, message: "Order not found!" });
     }
 
+    // Cancelling puts the units back on the shelf (only for sizes/products whose stock is tracked).
+    if (status === "CANCELLED" && order.status !== "CANCELLED") {
+      const lines = await prisma.orderItem.findMany({ where: { orderId: order.id } });
+      for (const l of lines) {
+        if (l.variantId) {
+          await prisma.productVariant.updateMany({ where: { id: l.variantId, stock: { not: null } }, data: { stock: { increment: l.quantity } } });
+        } else {
+          await prisma.product.updateMany({ where: { id: l.productId, stock: { not: null } }, data: { stock: { increment: l.quantity } } });
+        }
+      }
+    }
+
     const updated = await prisma.order.update({
       where: { id: req.params.id },
       data:  { status },

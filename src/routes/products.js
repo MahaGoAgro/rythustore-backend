@@ -7,6 +7,48 @@ const router = express.Router();
 
 const withVariants = { variants: { orderBy: { price: "asc" } } };
 
+// stock rules shared with cart + checkout
+const { isAvailable, maxQtyOf } = require("../utils/pricing");
+
+// parse the admin's stock box: "" / null = not tracked, otherwise a whole number >= 0
+const parseStock = (v) => {
+  if (v === undefined) return undefined;                 // field not sent: leave unchanged
+  if (v === null || v === "") return null;
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < 0) throw new Error("Stock must be a whole number (0 or more).");
+  return n;
+};
+
+// Adds what the pages need: per-size availability, the most you can buy, and the
+// "popular" size (the one customers buy most), which the page opens on by default.
+const decorate = async (products) => {
+  const variantIds = products.flatMap((p) => p.variants.map((v) => v.id));
+  const popularity = {};
+  if (variantIds.length) {
+    const rows = await prisma.orderItem.groupBy({
+      by: ["variantId"],
+      where: { variantId: { in: variantIds }, order: { status: { not: "CANCELLED" } } },
+      _sum: { quantity: true },
+    });
+    rows.forEach((r) => { popularity[r.variantId] = r._sum.quantity || 0; });
+  }
+  return products.map((p) => {
+    const variants = p.variants.map((v) => ({ ...v, available: isAvailable(v), maxQty: maxQtyOf(v), sold: popularity[v.id] || 0 }));
+    const sellable = variants.filter((v) => v.available);
+    // most purchased size wins; if nobody has bought yet, no default is forced (page falls back to first)
+    let popularId = null, best = 0;
+    sellable.forEach((v) => { if (v.sold > best) { best = v.sold; popularId = v.id; } });
+    variants.forEach((v) => { v.popular = v.id === popularId; });
+    const hasSizes = variants.length > 0;
+    return {
+      ...p,
+      variants,
+      available: p.inStock && (hasSizes ? sellable.length > 0 : isAvailable(p)),
+      maxQty:    hasSizes ? undefined : maxQtyOf(p),
+    };
+  });
+};
+
 // ── GET /api/products ──────────────────────────
 router.get("/", async (req, res) => {
   try {
@@ -38,7 +80,8 @@ router.get("/", async (req, res) => {
     if (sort === "newest")     orderBy = { createdAt: "desc" };
     if (sort === "discount")   orderBy = { discount: "desc" };
 
-    const products = await prisma.product.findMany({ where, orderBy, include: withVariants });
+    const found    = await prisma.product.findMany({ where, orderBy, include: withVariants });
+    const products = await decorate(found);
 
     res.json({ success: true, count: products.length, products });
   } catch (err) {
@@ -52,7 +95,8 @@ router.get("/:id", async (req, res) => {
   try {
     const product = await prisma.product.findUnique({ where: { id: req.params.id }, include: withVariants });
     if (!product) return res.status(404).json({ success: false, message: "Product not found!" });
-    res.json({ success: true, product });
+    const [decorated] = await decorate([product]);
+    res.json({ success: true, product: decorated });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
@@ -63,6 +107,7 @@ router.post("/", protect, adminOnly, async (req, res) => {
   try {
     const { name, brand, category, price, originalPrice, discount,
             isBestseller, flashSaleEndsAt, unit, desc, imageUrl, badge, rating, reviews } = req.body;
+    const stock = parseStock(req.body.stock);
 
     if (!name || !brand || !category || !price || !unit || !desc) {
       return res.status(400).json({ success: false, message: "Please fill all required fields!" });
@@ -85,12 +130,13 @@ router.post("/", protect, adminOnly, async (req, res) => {
         badge:    badge    || null,
         rating:   rating   ? parseFloat(rating) : 0,
         reviews:  reviews  ? parseInt(reviews)  : 0,
+        stock:    stock === undefined ? null : stock,
       },
     });
 
     res.status(201).json({ success: true, message: "Product added!", product });
   } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
+    res.status(/^Stock must/.test(err.message) ? 400 : 500).json({ success: false, message: err.message });
   }
 });
 
@@ -99,6 +145,7 @@ router.put("/:id", protect, adminOnly, async (req, res) => {
   try {
     const { name, brand, category, price, originalPrice, discount,
             isBestseller, flashSaleEndsAt, unit, desc, imageUrl, badge, rating, reviews } = req.body;
+    const stock = parseStock(req.body.stock);
 
     if (category && !CATEGORY_KEYS.includes(String(category).toUpperCase())) {
       return res.status(400).json({ success: false, message: "Invalid category!" });
@@ -119,12 +166,13 @@ router.put("/:id", protect, adminOnly, async (req, res) => {
         badge:    badge    || null,
         rating:   rating   ? parseFloat(rating) : undefined,
         reviews:  reviews  ? parseInt(reviews)  : undefined,
+        stock,
       },
     });
 
     res.json({ success: true, message: "Product updated!", product });
   } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
+    res.status(/^Stock must/.test(err.message) ? 400 : 500).json({ success: false, message: err.message });
   }
 });
 

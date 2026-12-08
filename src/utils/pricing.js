@@ -10,8 +10,17 @@ class CartError extends Error {
   }
 }
 
+const MAX_QTY = 99;
+
 // One unit's price: the chosen size's price, otherwise the product's base price.
 const unitPriceOf = (item) => (item.variant ? item.variant.price : item.product.price);
+
+// ── Stock rules (one place) ───────────────────────────────────────────
+// `stock` null = not tracked, only the inStock switch applies.
+// With sizes, the SIZE's stock is what counts; without sizes, the product's.
+const stockRecordOf = (item) => (item.variant ? item.variant : item.product);
+const isAvailable   = (rec) => !!rec.inStock && (rec.stock == null || rec.stock > 0);
+const maxQtyOf      = (rec) => (isAvailable(rec) ? Math.min(MAX_QTY, rec.stock == null ? MAX_QTY : rec.stock) : 0);
 
 // Prices a user's cart. `db` can be the normal client or a transaction client.
 const priceCart = async (userId, db = prisma) => {
@@ -24,6 +33,7 @@ const priceCart = async (userId, db = prisma) => {
   const lines = items.map((item) => {
     const unitPrice = unitPriceOf(item);
     return {
+      maxQty:      maxQtyOf(stockRecordOf(item)),
       productId:   item.productId,
       variantId:   item.variant ? item.variant.id   : null,
       variantSize: item.variant ? item.variant.size : null,
@@ -36,9 +46,13 @@ const priceCart = async (userId, db = prisma) => {
   // Add up in whole paise so floating-point rounding never touches money.
   const totalPaise = lines.reduce((sum, l) => sum + Math.round(l.unitPrice * 100) * l.quantity, 0);
 
-  const problems = items
-    .filter((i) => !i.product.inStock || (i.variant && !i.variant.inStock))
-    .map((i) => `${i.product.name}${i.variant ? ` (${i.variant.size})` : ""} is out of stock`);
+  const problems = [];
+  for (const i of items) {
+    const name = `${i.product.name}${i.variant ? ` (${i.variant.size})` : ""}`;
+    const rec  = stockRecordOf(i);
+    if (!i.product.inStock || !isAvailable(rec))  problems.push(`${name} is out of stock`);
+    else if (i.quantity > maxQtyOf(rec))          problems.push(`Only ${maxQtyOf(rec)} of ${name} left. Please reduce the quantity`);
+  }
 
   return { items, lines, totalPaise, total: totalPaise / 100, problems };
 };
@@ -96,6 +110,22 @@ const createOrderFromCart = async ({ userId, address, paymentMode, status, payme
         include: { items: { include: { product: true } } },
       });
 
+      // Take the units off the shelf. The guarded update only succeeds if enough are
+      // left, so two customers can never both buy the last unit.
+      for (const item of cart.items) {
+        const rec = stockRecordOf(item);
+        if (rec.stock == null) continue;                              // not tracked
+        const table = item.variant ? tx.productVariant : tx.product;
+        const id    = item.variant ? item.variant.id : item.productId;
+        const done  = await table.updateMany({
+          where: { id, stock: { gte: item.quantity } },
+          data:  { stock: { decrement: item.quantity } },
+        });
+        if (done.count === 0) {
+          throw new CartError(`Sorry, ${item.product.name}${item.variant ? ` (${item.variant.size})` : ""} just sold out or has fewer units left.`, 409);
+        }
+      }
+
       const removed = await tx.cartItem.deleteMany({ where: { id: { in: cart.items.map((i) => i.id) } } });
       if (removed.count !== cart.items.length) {
         throw new CartError("This order was already placed.", 409);
@@ -107,4 +137,4 @@ const createOrderFromCart = async ({ userId, address, paymentMode, status, payme
   );
 };
 
-module.exports = { CartError, unitPriceOf, priceCart, resolveAddress, createOrderFromCart };
+module.exports = { CartError, MAX_QTY, unitPriceOf, stockRecordOf, isAvailable, maxQtyOf, priceCart, resolveAddress, createOrderFromCart };

@@ -1,12 +1,11 @@
 const express = require("express");
 const prisma  = require("../config/db");
 const { protect } = require("../middleware/auth");
-const { priceCart } = require("../utils/pricing");
+const { priceCart, MAX_QTY, stockRecordOf, isAvailable, maxQtyOf } = require("../utils/pricing");
 
 const router = express.Router();
 router.use(protect);
 
-const MAX_QTY = 99;
 const toQty = (v) => {
   const n = Number(v);
   return Number.isInteger(n) && n >= 1 && n <= MAX_QTY ? n : null;
@@ -21,6 +20,7 @@ router.get("/", async (req, res) => {
       variantSize: item.variant ? item.variant.size : null,
       unitPrice:   cart.lines[i].unitPrice,
       lineTotal:   cart.lines[i].lineTotal,
+      maxQty:      cart.lines[i].maxQty,          // most the customer can have (stock-limited)
     }));
     res.json({ success: true, count: items.length, total: cart.total, items });
   } catch (err) {
@@ -49,17 +49,31 @@ router.post("/add", async (req, res) => {
       if (!variant || variant.productId !== productId) {
         return res.status(404).json({ success: false, message: "Size option not found for this product!" });
       }
-      if (!variant.inStock) return res.status(400).json({ success: false, message: "This size is out of stock!" });
     }
 
+    // Stock check: with sizes the SIZE's stock counts, otherwise the product's.
+    const rec = variant || product;
+    if (!isAvailable(rec)) {
+      return res.status(400).json({ success: false, message: variant ? "This size is out of stock!" : "This product is out of stock!" });
+    }
+    const limit      = maxQtyOf(rec);
     const variantKey = variant ? variant.id : "base";
+    const existing   = await prisma.cartItem.findUnique({
+      where: { userId_productId_variantKey: { userId: req.user.id, productId, variantKey } },
+    });
+    const inCart  = existing ? existing.quantity : 0;
+    const canAdd  = limit - inCart;
+    if (canAdd <= 0) {
+      return res.status(400).json({ success: false, message: `You already have the maximum available (${limit}) in your cart.` });
+    }
+    const addQty  = Math.min(quantity, canAdd);
 
     // Atomic add-or-increase: a double tap cannot create two rows.
     const cartItem = await prisma.cartItem.upsert({
       where:  { userId_productId_variantKey: { userId: req.user.id, productId, variantKey } },
-      update: { quantity: { increment: quantity } },
+      update: { quantity: { increment: addQty } },
       create: {
-        userId: req.user.id, productId, variantKey, quantity,
+        userId: req.user.id, productId, variantKey, quantity: addQty,
         variantId:   variant ? variant.id   : null,
         variantSize: variant ? variant.size : null,   // taken from the database, not the browser
       },
@@ -71,7 +85,13 @@ router.post("/add", async (req, res) => {
       cartItem.quantity = MAX_QTY;
     }
 
-    res.json({ success: true, message: "Added to cart!", cartItem });
+    const clamped = addQty < quantity;
+    res.json({
+      success: true,
+      message: clamped ? `Only ${limit} available. Cart updated to ${cartItem.quantity}.` : "Added to cart!",
+      limited: clamped,
+      cartItem,
+    });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
@@ -83,13 +103,23 @@ router.put("/:id", async (req, res) => {
     const quantity = toQty(req.body.quantity);
     if (quantity === null) return res.status(400).json({ success: false, message: "Quantity must be a whole number from 1 to 99!" });
 
-    const result = await prisma.cartItem.updateMany({
-      where: { id: req.params.id, userId: req.user.id },   // owner check
-      data:  { quantity },
+    const item = await prisma.cartItem.findFirst({
+      where:   { id: req.params.id, userId: req.user.id },   // owner check
+      include: { product: true, variant: true },
     });
-    if (result.count === 0) return res.status(404).json({ success: false, message: "Cart item not found!" });
+    if (!item) return res.status(404).json({ success: false, message: "Cart item not found!" });
 
-    res.json({ success: true, message: "Cart updated!" });
+    const limit = maxQtyOf(stockRecordOf(item));
+    if (limit <= 0) return res.status(400).json({ success: false, message: "This item is out of stock. Please remove it from your cart." });
+    const finalQty = Math.min(quantity, limit);
+
+    await prisma.cartItem.update({ where: { id: item.id }, data: { quantity: finalQty } });
+    res.json({
+      success: true,
+      quantity: finalQty,
+      limited:  finalQty < quantity,
+      message:  finalQty < quantity ? `Only ${limit} available.` : "Cart updated!",
+    });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
